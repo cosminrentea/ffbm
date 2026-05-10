@@ -5,9 +5,10 @@ require 'fileutils'
 require 'json'
 require 'optparse'
 require 'uri'
+require 'time'
 
 module FFBM
-  VERSION = "0.2.0"
+  VERSION = "0.3.0"
 
   class Database
     def initialize(profile_path: nil)
@@ -74,9 +75,10 @@ module FFBM
 
   class BookmarkResult
     attr_accessor :url, :title, :tags, :date_added, :last_modified, :last_visited, :visit_count, :folder
+    attr_accessor :date_added_raw, :last_modified_raw, :last_visited_raw
 
-    def to_h
-      {
+    def to_h(fields: nil, folder_format: :array)
+      h = {
         url: @url,
         title: @title,
         tags: @tags || [],
@@ -84,8 +86,18 @@ module FFBM
         last_modified: @last_modified,
         last_visited: @last_visited,
         visit_count: @visit_count || 0,
-        folder: @folder
+        folder: folder_format == :flat ? (@folder || []).join("/") : (@folder || [])
       }
+      if fields
+        h.select { |k, _| fields.include?(k.to_s) }
+      else
+        h
+      end
+    end
+
+    def searchable_text
+      parts = [@title, @url, (@folder || []).join("/"), (@tags || []).join(" ")]
+      parts.compact.join(" ")
     end
   end
 
@@ -94,16 +106,45 @@ module FFBM
       @db = db
     end
 
-    def search(tags: [], any: false, title: nil, order: "created", asc: false, limit: 50, count: false, group_by: nil)
+    def find(query:, regex: false, any: false, folder: nil, order: "created", asc: false,
+             limit: nil, count: false, group_by: nil, since_date: nil, before_date: nil,
+             fields: nil, pretty: false, folder_format: :array)
       @db.with_db do |db|
-        bookmarks = fetch_all_bookmarks(db)
-        tag_map = fetch_tag_map(db)
-        folder_map = fetch_folder_paths(db)
+        bookmarks = load_bookmarks(db)
 
-        bookmarks.each do |bm|
-          bm.tags = tag_map[bm.url] || []
-          bm.folder = folder_map[bm.instance_variable_get(:@bookmark_id)] || ""
+        if regex
+          begin
+            pattern = Regexp.new(query, Regexp::IGNORECASE)
+          rescue RegexpError => e
+            $stderr.puts "Invalid regex: #{e.message}"
+            exit 1
+          end
+          bookmarks = bookmarks.select { |bm| bm.searchable_text =~ pattern }
+        else
+          terms = query.split(",").map(&:strip).map(&:downcase)
+          bookmarks = bookmarks.select do |bm|
+            text = bm.searchable_text.downcase
+            if any
+              terms.any? { |t| text.include?(t) }
+            else
+              terms.all? { |t| text.include?(t) }
+            end
+          end
         end
+
+        bookmarks = apply_folder_filter(bookmarks, folder)
+        bookmarks = apply_date_filters(bookmarks, since_date, before_date, order)
+        bookmarks = sort_bookmarks(bookmarks, order, asc)
+        output(bookmarks, limit: limit, count: count, group_by: group_by,
+               fields: fields, pretty: pretty, folder_format: folder_format)
+      end
+    end
+
+    def search(tags: [], any: false, title: nil, folder: nil, order: "created", asc: false,
+               limit: nil, count: false, group_by: nil, since_date: nil, before_date: nil,
+               fields: nil, pretty: false, folder_format: :array)
+      @db.with_db do |db|
+        bookmarks = load_bookmarks(db)
 
         unless tags.empty?
           terms = tags.map(&:downcase)
@@ -127,12 +168,17 @@ module FFBM
           bookmarks = bookmarks.select { |bm| bm.title =~ pattern }
         end
 
+        bookmarks = apply_folder_filter(bookmarks, folder)
+        bookmarks = apply_date_filters(bookmarks, since_date, before_date, order)
         bookmarks = sort_bookmarks(bookmarks, order, asc)
-        output(bookmarks, limit: limit, count: count, group_by: group_by)
+        output(bookmarks, limit: limit, count: count, group_by: group_by,
+               fields: fields, pretty: pretty, folder_format: folder_format)
       end
     end
 
-    def url_search(regex:, order: "created", asc: false, limit: 50, count: false, group_by: nil)
+    def url_search(regex:, folder: nil, order: "created", asc: false, limit: nil,
+                   count: false, group_by: nil, since_date: nil, before_date: nil,
+                   fields: nil, pretty: false, folder_format: :array)
       begin
         pattern = Regexp.new(regex, Regexp::IGNORECASE)
       rescue RegexpError => e
@@ -141,22 +187,17 @@ module FFBM
       end
 
       @db.with_db do |db|
-        bookmarks = fetch_all_bookmarks(db)
-        tag_map = fetch_tag_map(db)
-        folder_map = fetch_folder_paths(db)
-
-        bookmarks.each do |bm|
-          bm.tags = tag_map[bm.url] || []
-          bm.folder = folder_map[bm.instance_variable_get(:@bookmark_id)] || ""
-        end
-
+        bookmarks = load_bookmarks(db)
         bookmarks = bookmarks.select { |bm| bm.url =~ pattern }
+        bookmarks = apply_folder_filter(bookmarks, folder)
+        bookmarks = apply_date_filters(bookmarks, since_date, before_date, order)
         bookmarks = sort_bookmarks(bookmarks, order, asc)
-        output(bookmarks, limit: limit, count: count, group_by: group_by)
+        output(bookmarks, limit: limit, count: count, group_by: group_by,
+               fields: fields, pretty: pretty, folder_format: folder_format)
       end
     end
 
-    def tags(filter: nil)
+    def tags(filter: nil, pretty: false)
       @db.with_db do |db|
         query = <<~SQL
           SELECT
@@ -174,16 +215,75 @@ module FFBM
         results = db.execute(query)
 
         if filter
-          pattern = Regexp.new(filter, Regexp::IGNORECASE)
+          begin
+            pattern = Regexp.new(filter, Regexp::IGNORECASE)
+          rescue RegexpError => e
+            $stderr.puts "Invalid filter regex: #{e.message}"
+            exit 1
+          end
           results = results.select { |r| r['tag'] =~ pattern }
         end
 
         json = results.map { |r| { tag: r['tag'], count: r['count'] } }
-        puts JSON.pretty_generate(json)
+        emit(json, pretty: pretty)
       end
     end
 
-    def schema
+    def folders(filter: nil, pretty: false)
+      @db.with_db do |db|
+        folder_map = fetch_folder_paths(db)
+        bookmark_folders = {}
+        db.execute("SELECT id, parent FROM moz_bookmarks WHERE type = 1 AND parent NOT IN (SELECT id FROM moz_bookmarks WHERE parent = 4)").each do |row|
+          path = build_folder_path(folder_map, row['parent'])
+          bookmark_folders[path] ||= 0
+          bookmark_folders[path] += 1
+        end
+
+        results = bookmark_folders.map { |path, count| { path: path, count: count } }
+
+        if filter
+          begin
+            pattern = Regexp.new(filter, Regexp::IGNORECASE)
+          rescue RegexpError => e
+            $stderr.puts "Invalid filter regex: #{e.message}"
+            exit 1
+          end
+          results = results.select { |r| r[:path] =~ pattern }
+        end
+
+        results.sort_by! { |r| r[:path] }
+        emit(results, pretty: pretty)
+      end
+    end
+
+    def keywords(min_count: 5, folder: nil, limit: 30, pretty: false)
+      @db.with_db do |db|
+        bookmarks = load_bookmarks(db)
+        bookmarks = apply_folder_filter(bookmarks, folder)
+
+        word_counts = Hash.new(0)
+        stop_words = %w[the and for with from that this are was were has have had not but its your how can use get set new all our also into]
+
+        bookmarks.each do |bm|
+          next unless bm.title
+          bm.title.downcase.split(/[^a-z0-9]+/).each do |word|
+            next if word.length < 3
+            next if stop_words.include?(word)
+            word_counts[word] += 1
+          end
+        end
+
+        results = word_counts
+          .select { |_, c| c >= min_count }
+          .sort_by { |_, c| -c }
+          .first(limit)
+          .map { |word, count| { keyword: word, count: count } }
+
+        emit(results, pretty: pretty)
+      end
+    end
+
+    def schema(pretty: false)
       @db.with_db do |db|
         tables = db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
         result = {}
@@ -194,11 +294,25 @@ module FFBM
           result[name] = cols.map { |c| { name: c['name'], type: c['type'] } }
         end
 
-        puts JSON.pretty_generate(result)
+        emit(result, pretty: pretty)
       end
     end
 
     private
+
+    def load_bookmarks(db)
+      all = fetch_all_bookmarks(db)
+      tag_map = fetch_tag_map(db)
+      folder_raw = fetch_folder_paths(db)
+
+      all.each do |bm|
+        bm.tags = tag_map[bm.url] || []
+        parent_id = bm.instance_variable_get(:@parent_id)
+        path_str = build_folder_path(folder_raw, parent_id)
+        bm.folder = path_str.split("/")
+      end
+      all
+    end
 
     def fetch_all_bookmarks(db)
       query = <<~SQL
@@ -226,6 +340,9 @@ module FFBM
         bm.instance_variable_set(:@parent_id, row['parent'])
         bm.url = row['url']
         bm.title = row['title'] || ""
+        bm.date_added_raw = row['dateAdded']
+        bm.last_modified_raw = row['lastModified']
+        bm.last_visited_raw = row['last_visit_date']
         bm.date_added = format_timestamp(row['dateAdded'])
         bm.last_modified = format_timestamp(row['lastModified'])
         bm.last_visited = format_timestamp(row['last_visit_date'])
@@ -257,40 +374,79 @@ module FFBM
       db.execute("SELECT id, parent, title FROM moz_bookmarks WHERE type = 2").each do |row|
         folders[row['id']] = { parent: row['parent'], title: row['title'] || "" }
       end
+      folders
+    end
 
-      path_cache = {}
-      build_path = ->(id) do
-        return path_cache[id] if path_cache.key?(id)
-        folder = folders[id]
-        if folder.nil? || folder[:parent] == 1 || id == 1
-          path_cache[id] = folder ? folder[:title] : ""
-        else
-          parent_path = build_path.call(folder[:parent])
-          path_cache[id] = parent_path.empty? ? folder[:title] : "#{parent_path}/#{folder[:title]}"
+    def build_folder_path(folders, id)
+      parts = []
+      current = id
+      seen = {}
+      while current && folders[current] && !seen[current]
+        seen[current] = true
+        folder = folders[current]
+        parts.unshift(folder[:title]) unless folder[:title].empty?
+        break if folder[:parent] == 0 || folder[:parent] == 1
+        current = folder[:parent]
+      end
+      parts.join("/")
+    end
+
+    def apply_folder_filter(bookmarks, folder)
+      return bookmarks unless folder
+      prefix = folder.downcase
+      bookmarks.select { |bm| (bm.folder || []).join("/").downcase.start_with?(prefix) }
+    end
+
+    def apply_date_filters(bookmarks, since_date, before_date, order)
+      return bookmarks unless since_date || before_date
+
+      field = case order
+      when "modified" then :last_modified_raw
+      when "visited" then :last_visited_raw
+      else :date_added_raw
+      end
+
+      if since_date
+        since_us = parse_date_to_microseconds(since_date)
+        bookmarks = bookmarks.select do |bm|
+          val = bm.send(field)
+          val && val >= since_us
         end
-        path_cache[id]
       end
 
-      bookmark_folders = {}
-      db.execute("SELECT id, parent FROM moz_bookmarks WHERE type = 1").each do |row|
-        bookmark_folders[row['id']] = build_path.call(row['parent'])
+      if before_date
+        before_us = parse_date_to_microseconds(before_date)
+        bookmarks = bookmarks.select do |bm|
+          val = bm.send(field)
+          val && val < before_us
+        end
       end
-      bookmark_folders
+
+      bookmarks
+    end
+
+    def parse_date_to_microseconds(date_str)
+      Time.parse(date_str).to_i * 1_000_000
+    rescue ArgumentError
+      $stderr.puts "Invalid date: #{date_str} (use ISO format: YYYY-MM-DD)"
+      exit 1
     end
 
     def sort_bookmarks(bookmarks, order, asc)
       sorted = case order
       when "modified"
-        bookmarks.sort_by { |bm| bm.last_modified || "" }
+        bookmarks.sort_by { |bm| bm.last_modified_raw || 0 }
+      when "visited"
+        bookmarks.sort_by { |bm| bm.last_visited_raw || 0 }
       else
-        bookmarks.sort_by { |bm| bm.date_added || "" }
+        bookmarks.sort_by { |bm| bm.date_added_raw || 0 }
       end
       asc ? sorted : sorted.reverse
     end
 
-    def output(bookmarks, limit:, count:, group_by:)
+    def output(bookmarks, limit:, count:, group_by:, fields:, pretty:, folder_format:)
       if count
-        puts JSON.pretty_generate({ count: bookmarks.length })
+        emit({ count: bookmarks.length }, pretty: pretty)
         return
       end
 
@@ -309,17 +465,31 @@ module FFBM
           g
         when "folder"
           g = Hash.new(0)
-          bookmarks.each { |bm| g[bm.folder] += 1 }
+          bookmarks.each { |bm| g[(bm.folder || []).join("/")] += 1 }
           g
         end
         result = grouped.sort_by { |_, v| -v }.map { |k, v| { group: k, count: v } }
-        puts JSON.pretty_generate(result)
+        emit(result, pretty: pretty)
         return
       end
 
-      limited = bookmarks.first(limit)
-      json = limited.map(&:to_h)
-      puts JSON.pretty_generate(json)
+      total = bookmarks.length
+      if limit
+        limited = bookmarks.first(limit)
+        json = limited.map { |bm| bm.to_h(fields: fields, folder_format: folder_format) }
+        emit({ total: total, results: json }, pretty: pretty)
+      else
+        json = bookmarks.map { |bm| bm.to_h(fields: fields, folder_format: folder_format) }
+        emit(json, pretty: pretty)
+      end
+    end
+
+    def emit(data, pretty: false)
+      if pretty
+        puts JSON.pretty_generate(data)
+      else
+        puts JSON.generate(data)
+      end
     end
 
     def format_timestamp(microseconds)
@@ -329,26 +499,78 @@ module FFBM
   end
 end
 
+# --- Shared option helpers ---
+
+def add_common_options(o, global_opts)
+  o.on("--order ORDER", "Sort by: created, modified, visited") { |v| global_opts[:order] = v }
+  o.on("--asc", "Sort ascending") { global_opts[:asc] = true }
+  o.on("--desc", "Sort descending (default)") { global_opts[:asc] = false }
+  o.on("--limit N", Integer, "Max results (omit for all)") { |v| global_opts[:limit] = v }
+  o.on("--count", "Output only count") { global_opts[:count] = true }
+  o.on("--group-by GROUP", "Group by: tag, domain, folder") { |v| global_opts[:group_by] = v }
+  o.on("--folder FOLDER", "Filter by folder prefix") { |v| global_opts[:folder] = v }
+  o.on("--since DATE", "Only after this date (ISO: YYYY-MM-DD)") { |v| global_opts[:since] = v }
+  o.on("--before DATE", "Only before this date (ISO: YYYY-MM-DD)") { |v| global_opts[:before] = v }
+  o.on("--fields FIELDS", "Comma-separated fields to output") { |v| global_opts[:fields] = v.split(",").map(&:strip) }
+  o.on("--pretty", "Pretty-print JSON output") { global_opts[:pretty] = true }
+  o.on("--folder-format FORMAT", "Folder format: array (default), flat") { |v| global_opts[:folder_format] = v.to_sym }
+  o.on("--profile PATH", "Firefox profile path") { |v| global_opts[:profile] = v }
+end
+
 # --- CLI Parsing ---
 
-global_opts = { order: "created", asc: false, limit: 50, profile: nil }
+global_opts = {
+  order: "created", asc: false, limit: nil, profile: nil,
+  count: false, group_by: nil, folder: nil, since: nil, before: nil,
+  fields: nil, pretty: false, folder_format: :array
+}
 subcommand = ARGV.shift
 
 case subcommand
+when "find"
+  opts = { query: nil, regex: false, any: false }
+  parser = OptionParser.new do |o|
+    o.banner = "Usage: ffbm find QUERY [options]"
+    o.on("--regex", "Treat query as Ruby regex") { opts[:regex] = true }
+    o.on("--any", "Match ANY term (default: ALL)") { opts[:any] = true }
+    add_common_options(o, global_opts)
+  end
+  parser.parse!(ARGV)
+  opts[:query] = ARGV.shift
+
+  unless opts[:query]
+    $stderr.puts "Error: query argument is required"
+    $stderr.puts parser.help
+    exit 1
+  end
+
+  db = FFBM::Database.new(profile_path: global_opts[:profile])
+  cmd = FFBM::Commands.new(db)
+  cmd.find(
+    query: opts[:query],
+    regex: opts[:regex],
+    any: opts[:any],
+    folder: global_opts[:folder],
+    order: global_opts[:order],
+    asc: global_opts[:asc],
+    limit: global_opts[:limit],
+    count: global_opts[:count],
+    group_by: global_opts[:group_by],
+    since_date: global_opts[:since],
+    before_date: global_opts[:before],
+    fields: global_opts[:fields],
+    pretty: global_opts[:pretty],
+    folder_format: global_opts[:folder_format]
+  )
+
 when "search"
-  opts = { tags: [], any: false, title: nil, count: false, group_by: nil }
+  opts = { tags: [], any: false, title: nil }
   parser = OptionParser.new do |o|
     o.banner = "Usage: ffbm search [options]"
     o.on("--tags TAGS", "Comma-separated tag search terms") { |v| opts[:tags] = v.split(",").map(&:strip) }
     o.on("--any", "Match ANY tag (default: ALL)") { opts[:any] = true }
     o.on("--title PATTERN", "Filter by title regex") { |v| opts[:title] = v }
-    o.on("--order ORDER", "Sort by: created, modified") { |v| global_opts[:order] = v }
-    o.on("--asc", "Sort ascending (default: descending)") { global_opts[:asc] = true }
-    o.on("--desc", "Sort descending") { global_opts[:asc] = false }
-    o.on("--limit N", Integer, "Max results (default: 50)") { |v| global_opts[:limit] = v }
-    o.on("--count", "Output only count") { opts[:count] = true }
-    o.on("--group-by GROUP", "Group by: tag, domain, folder") { |v| opts[:group_by] = v }
-    o.on("--profile PATH", "Firefox profile path") { |v| global_opts[:profile] = v }
+    add_common_options(o, global_opts)
   end
   parser.parse!(ARGV)
 
@@ -358,25 +580,25 @@ when "search"
     tags: opts[:tags],
     any: opts[:any],
     title: opts[:title],
+    folder: global_opts[:folder],
     order: global_opts[:order],
     asc: global_opts[:asc],
     limit: global_opts[:limit],
-    count: opts[:count],
-    group_by: opts[:group_by]
+    count: global_opts[:count],
+    group_by: global_opts[:group_by],
+    since_date: global_opts[:since],
+    before_date: global_opts[:before],
+    fields: global_opts[:fields],
+    pretty: global_opts[:pretty],
+    folder_format: global_opts[:folder_format]
   )
 
 when "url"
-  opts = { regex: nil, count: false, group_by: nil }
+  opts = { regex: nil }
   parser = OptionParser.new do |o|
     o.banner = "Usage: ffbm url [options]"
     o.on("--regex PATTERN", "Ruby regex to match URLs") { |v| opts[:regex] = v }
-    o.on("--order ORDER", "Sort by: created, modified") { |v| global_opts[:order] = v }
-    o.on("--asc", "Sort ascending") { global_opts[:asc] = true }
-    o.on("--desc", "Sort descending") { global_opts[:asc] = false }
-    o.on("--limit N", Integer, "Max results") { |v| global_opts[:limit] = v }
-    o.on("--count", "Output only count") { opts[:count] = true }
-    o.on("--group-by GROUP", "Group by: tag, domain, folder") { |v| opts[:group_by] = v }
-    o.on("--profile PATH", "Firefox profile path") { |v| global_opts[:profile] = v }
+    add_common_options(o, global_opts)
   end
   parser.parse!(ARGV)
 
@@ -390,11 +612,17 @@ when "url"
   cmd = FFBM::Commands.new(db)
   cmd.url_search(
     regex: opts[:regex],
+    folder: global_opts[:folder],
     order: global_opts[:order],
     asc: global_opts[:asc],
     limit: global_opts[:limit],
-    count: opts[:count],
-    group_by: opts[:group_by]
+    count: global_opts[:count],
+    group_by: global_opts[:group_by],
+    since_date: global_opts[:since],
+    before_date: global_opts[:before],
+    fields: global_opts[:fields],
+    pretty: global_opts[:pretty],
+    folder_format: global_opts[:folder_format]
   )
 
 when "tags"
@@ -402,51 +630,97 @@ when "tags"
   parser = OptionParser.new do |o|
     o.banner = "Usage: ffbm tags [options]"
     o.on("--filter PATTERN", "Regex to filter tag names") { |v| opts[:filter] = v }
+    o.on("--pretty", "Pretty-print JSON output") { global_opts[:pretty] = true }
     o.on("--profile PATH", "Firefox profile path") { |v| global_opts[:profile] = v }
   end
   parser.parse!(ARGV)
 
   db = FFBM::Database.new(profile_path: global_opts[:profile])
   cmd = FFBM::Commands.new(db)
-  cmd.tags(filter: opts[:filter])
+  cmd.tags(filter: opts[:filter], pretty: global_opts[:pretty])
+
+when "folders"
+  opts = { filter: nil }
+  parser = OptionParser.new do |o|
+    o.banner = "Usage: ffbm folders [options]"
+    o.on("--filter PATTERN", "Regex to filter folder paths") { |v| opts[:filter] = v }
+    o.on("--pretty", "Pretty-print JSON output") { global_opts[:pretty] = true }
+    o.on("--profile PATH", "Firefox profile path") { |v| global_opts[:profile] = v }
+  end
+  parser.parse!(ARGV)
+
+  db = FFBM::Database.new(profile_path: global_opts[:profile])
+  cmd = FFBM::Commands.new(db)
+  cmd.folders(filter: opts[:filter], pretty: global_opts[:pretty])
+
+when "keywords"
+  opts = { min_count: 5, folder: nil, limit: 30 }
+  parser = OptionParser.new do |o|
+    o.banner = "Usage: ffbm keywords [options]"
+    o.on("--min-count N", Integer, "Minimum occurrences (default: 5)") { |v| opts[:min_count] = v }
+    o.on("--folder FOLDER", "Scope to folder prefix") { |v| opts[:folder] = v }
+    o.on("--limit N", Integer, "Max keywords to return (default: 30)") { |v| opts[:limit] = v }
+    o.on("--pretty", "Pretty-print JSON output") { global_opts[:pretty] = true }
+    o.on("--profile PATH", "Firefox profile path") { |v| global_opts[:profile] = v }
+  end
+  parser.parse!(ARGV)
+
+  db = FFBM::Database.new(profile_path: global_opts[:profile])
+  cmd = FFBM::Commands.new(db)
+  cmd.keywords(min_count: opts[:min_count], folder: opts[:folder], limit: opts[:limit], pretty: global_opts[:pretty])
 
 when "schema"
   parser = OptionParser.new do |o|
     o.banner = "Usage: ffbm schema"
+    o.on("--pretty", "Pretty-print JSON output") { global_opts[:pretty] = true }
     o.on("--profile PATH", "Firefox profile path") { |v| global_opts[:profile] = v }
   end
   parser.parse!(ARGV)
 
   db = FFBM::Database.new(profile_path: global_opts[:profile])
   cmd = FFBM::Commands.new(db)
-  cmd.schema
+  cmd.schema(pretty: global_opts[:pretty])
 
 when "-h", "--help", "help", nil
   puts <<~HELP
-    ffbm - Firefox Bookmarks Manager (read-only)
+    ffbm v#{FFBM::VERSION} - Firefox Bookmarks query tool (read-only)
 
     Usage: ffbm <command> [options]
 
     Commands:
-      search    Search bookmarks by tags and/or title
+      find      Full-text search across all fields (primary command)
+      search    Search by tags and/or title regex
       url       Reverse search by URL regex
-      tags      List and filter available tags
+      keywords  Extract top keywords from bookmark titles
+      folders   List folder tree with counts
+      tags      List explicit Firefox tags
       schema    Show database structure
 
-    Global options (available on search, url):
-      --order ORDER   Sort by: created, modified (default: created)
-      --asc           Sort ascending
-      --desc          Sort descending (default)
-      --limit N       Max results (default: 50)
-      --count         Output only the match count
-      --group-by X    Group results by: tag, domain, folder
-      --profile PATH  Override Firefox profile path
+    Common options (find, search, url):
+      --order ORDER     Sort by: created, modified, visited (default: created)
+      --asc             Sort ascending
+      --desc            Sort descending (default)
+      --limit N         Max results (omit for all; wraps output in {total, results})
+      --count           Output only the match count
+      --group-by X      Group results by: tag, domain, folder
+      --folder PREFIX   Filter by folder path prefix
+      --since DATE      Only after date (YYYY-MM-DD)
+      --before DATE     Only before date (YYYY-MM-DD)
+      --fields F1,F2    Output only specified fields
+      --pretty          Pretty-print JSON
+      --folder-format X Folder format: array (default), flat
+      --profile PATH    Override Firefox profile path
 
     Examples:
+      ffbm find "grafana"
+      ffbm find "adobe,aep" --since 2025-01-01
+      ffbm find "confluence.*commerce" --regex
+      ffbm find "splunk" --fields url,title
+      ffbm keywords --min-count 10
+      ffbm keywords --folder "toolbar/AEP"
+      ffbm folders --filter "AAM"
       ffbm search --tags "aam,jira"
-      ffbm search --tags "aam" --any --order modified
-      ffbm url --regex "github\\.com/(rentea|cosminrentea)"
-      ffbm tags --filter "art"
+      ffbm url --regex "github\\.com/OneAdobe"
   HELP
 
 else

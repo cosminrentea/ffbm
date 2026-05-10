@@ -1,6 +1,6 @@
 ---
 name: firefox-bookmarks
-description: Query Firefox bookmarks read-only from places.sqlite. Search by tags, filter by URL regex, list tags, aggregate results. Use when working with Firefox bookmarks, finding bookmarks by tag or URL pattern, analyzing bookmark usage, or exploring bookmark metadata.
+description: Query Firefox bookmarks read-only from places.sqlite. Full-text search across titles/URLs/folders/tags, keyword extraction, folder navigation, tag filtering, URL regex, date filters, field selection. Use when looking up bookmarks, finding saved links by topic, or discovering what the user has bookmarked.
 ---
 
 # Firefox Bookmarks (ffbm) - Read-Only Query Tool
@@ -10,7 +10,6 @@ description: Query Firefox bookmarks read-only from places.sqlite. Search by tag
 - **READ-ONLY**: NEVER issue INSERT, UPDATE, DELETE, DROP, ALTER, CREATE, or any mutating SQL.
 - All access is via a temporary copy of places.sqlite opened in read-only mode.
 - The original database is never opened directly.
-- No script in this project writes to any SQLite file.
 
 ## CLI Location
 
@@ -18,81 +17,105 @@ description: Query Firefox bookmarks read-only from places.sqlite. Search by tag
 ~/github/cosminrentea/ffbm/scripts/ffbm
 ```
 
+## Agent Workflow
+
+1. Start with `ffbm keywords` to discover the vocabulary of bookmarked content
+2. Use `ffbm folders` to understand the organizational structure
+3. Use `ffbm find` for full-text search across all fields
+4. Narrow with `--folder`, `--since`, `--fields` as needed
+
 ## Commands
 
-### search - Find bookmarks by tags and/or title
+### find - Full-text search (primary command)
+
+Searches across title, URL, folder path, and tags simultaneously.
 
 ```bash
-ruby ~/github/cosminrentea/ffbm/scripts/ffbm search --tags "term1,term2" [--any] [--title REGEX] [--order created|modified] [--asc] [--limit N] [--count] [--group-by tag|domain|folder]
+ffbm find "grafana"                        # single term
+ffbm find "adobe,aep,edge"                # AND: all terms must match
+ffbm find "adobe,aep" --any               # OR: any term matches
+ffbm find "confluence.*commerce" --regex   # full Ruby regex
+ffbm find "splunk" --folder "toolbar/AEP"  # scoped to folder
+ffbm find "jira" --since 2025-01-01 --fields url,title
 ```
 
-- Tags are matched case-insensitively as substrings (e.g. "aam" matches "artifactory AAM", "jira aam edge")
-- Default logic: AND (bookmark must match ALL tag terms)
-- `--any` switches to OR (match ANY term)
-- `--title` filters by Ruby regex on bookmark title
+### keywords - Discover bookmark vocabulary
+
+Extracts most-used words from bookmark titles. Use this first to understand what topics are bookmarked.
+
+```bash
+ffbm keywords                              # top 30, min 5 occurrences
+ffbm keywords --min-count 10               # only frequent terms
+ffbm keywords --folder "toolbar/AEP"       # scoped to folder subtree
+ffbm keywords --limit 50                   # more results
+```
+
+### folders - Folder tree with counts
+
+```bash
+ffbm folders                               # all folders
+ffbm folders --filter "AAM"               # filter by regex
+```
+
+### search - Filter by explicit tags
+
+```bash
+ffbm search --tags "aam,jira"             # AND: both must match
+ffbm search --tags "aam,jira" --any       # OR: either matches
+ffbm search --title "dashboard"           # filter by title regex
+```
+
+Tags match case-insensitively as substrings (e.g. "aam" matches "artifactory AAM").
 
 ### url - Reverse search by URL regex
 
 ```bash
-ruby ~/github/cosminrentea/ffbm/scripts/ffbm url --regex "PATTERN" [--order created|modified] [--asc] [--limit N] [--count] [--group-by tag|domain|folder]
+ffbm url --regex "github\.com/OneAdobe"
+ffbm url --regex "confluence.*adobe" --group-by folder
 ```
 
-- Uses full Ruby regex (PCRE-style) against bookmark URLs
-- Example: `--regex "github\.com/(rentea|cosminrentea)"`
-
-### tags - List available tags
+### tags - List explicit Firefox tags
 
 ```bash
-ruby ~/github/cosminrentea/ffbm/scripts/ffbm tags [--filter REGEX]
+ffbm tags                                  # all tags with counts
+ffbm tags --filter "art"                  # filter by regex
 ```
-
-- Lists all tags with bookmark counts
-- `--filter` narrows by regex on tag name
 
 ### schema - Database structure
 
 ```bash
-ruby ~/github/cosminrentea/ffbm/scripts/ffbm schema
+ffbm schema
 ```
 
-## Output
+## Common Options (find, search, url)
 
-All output is JSON (array of objects or aggregation result). Pipe to `jq` for further processing.
+| Flag | Description |
+|------|-------------|
+| `--order ORDER` | Sort by: created, modified, visited (default: created) |
+| `--asc` | Sort ascending |
+| `--desc` | Sort descending (default) |
+| `--limit N` | Max results (omit for all). Wraps output: `{"total": N, "results": [...]}` |
+| `--count` | Output only `{"count": N}` |
+| `--group-by X` | Group by: tag, domain, folder |
+| `--folder PREFIX` | Filter by folder path prefix (e.g. "toolbar/AAM") |
+| `--since DATE` | Only after date (YYYY-MM-DD) |
+| `--before DATE` | Only before date (YYYY-MM-DD) |
+| `--fields F1,F2` | Output only specified fields (e.g. url,title,tags) |
+| `--pretty` | Pretty-print JSON |
+| `--folder-format X` | Folder format: array (default), flat |
 
-Bookmark object fields:
-- `url`, `title`, `tags` (array), `date_added`, `last_modified`, `last_visited`, `visit_count`, `folder`
+## Output Format
 
-## Common Workflows
-
-### Find bookmarks by tag keywords
-```bash
-ffbm search --tags "jira,aam"           # AND: must match both
-ffbm search --tags "jira,aam" --any     # OR: match either
+Compact JSON by default. All bookmark objects have:
+```
+url, title, tags (array), date_added, last_modified, last_visited, visit_count, folder (array)
 ```
 
-### Find bookmarks by URL pattern
-```bash
-ffbm url --regex "confluence.*adobe"
-ffbm url --regex "github\.com/rentea"
-```
+Without `--limit`: bare JSON array.
+With `--limit N`: `{"total": <total_matches>, "results": [...]}`
 
-### Get counts and groupings
-```bash
-ffbm search --tags "migration" --count
-ffbm search --tags "migration" --group-by domain
-ffbm url --regex "adobe" --group-by folder
-```
+## Database Notes
 
-### Order by time
-```bash
-ffbm search --tags "open-source" --order modified --asc
-ffbm url --regex "github" --order created --limit 10
-```
-
-## Database Structure
-
-Firefox `places.sqlite` key tables:
-
-- **moz_bookmarks**: entries (type=1), folders (type=2). Tags are folders under parent=4.
-- **moz_places**: URLs, visit counts, timestamps.
-- Timestamps are microseconds since Unix epoch.
+- 1550+ bookmarks, 25 explicit tags (only 29 bookmarks tagged)
+- Folder paths are the primary taxonomy (e.g. toolbar/AAM/AAM-EDGE, toolbar/AEP)
+- Title keywords are the richest search surface (343 words appear 5+ times)
